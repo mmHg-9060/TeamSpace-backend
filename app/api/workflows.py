@@ -56,10 +56,6 @@ def _approval_item(record: Resource, db: Session, viewer: User) -> dict[str, Any
     return result
 
 
-def _is_fa(user: User) -> bool:
-    return "fa" in {str(role).strip().casefold() for role in (user.roles or [])}
-
-
 def _approvers(
     db: Session,
     kind: str,
@@ -67,17 +63,34 @@ def _approvers(
     author_id: int | None = None,
     project_id: int | None = None,
 ) -> list[User]:
-    """모든 결재는 FA 한 명이 승인하고, 그 승인이 최종이다.
-
-    기안자가 아닌 FA 를 먼저 고르고, 기안자 말고 FA 가 없으면 기안한 FA 본인이 승인한다.
-    """
-    fa = [
+    users = list(db.scalars(select(User).order_by(User.id)))
+    eligible = [u for u in users if u.id != author_id]
+    line: list[User] = []
+    if kind in {"비용 승인", "인력 지원"} and project_id:
+        project = db.scalar(
+            select(Resource).where(
+                Resource.resource_type == "project", Resource.id == project_id
+            )
+        )
+        pm_id = (project.payload or {}).get("pmId") if project else None
+        pm = next((u for u in eligible if u.id == pm_id), None)
+        if pm:
+            line.append(pm)
+    leads = [
         u
-        for u in db.scalars(select(User).where(User.active.is_(True)).order_by(User.id))
-        if _is_fa(u)
+        for u in eligible
+        if u.id not in {approver.id for approver in line}
+        if u.department == "NativeOps"
+        and set(u.roles or []).intersection({"Leader", "Admin", "Lead", "부서 리드"})
     ]
-    others = [u for u in fa if u.id != author_id]
-    return (others or fa)[:1]
+    if not leads:
+        leads = [u for u in eligible if "Admin" in (u.roles or [])]
+    line.extend(leads[:1])
+    if kind in {"비용 승인", "인력 지원", "프로젝트 요청", "프로젝트 승인", "운영 요청"} and amount >= 200000:
+        fa = [u for u in eligible if set(u.roles or []).intersection({"FA", "Admin"})]
+        fa = [u for u in fa if u.id not in {approver.id for approver in line}]
+        line.extend(fa[:1])
+    return line
 
 
 def _notify_approval(
@@ -349,7 +362,10 @@ def create_approval(
         else _approvers(db, kind, amount, user.id, payload.projectId)
     )
     if not draft and not approvers:
-        raise HTTPException(409, "결재를 승인할 FA 계정이 없습니다.")
+        raise HTTPException(
+            409,
+            "결재를 제출하려면 본인 외의 NativeOps 리드 또는 관리자 계정이 필요합니다.",
+        )
     project_record = None
     if payload.projectId:
         project_record = db.scalar(
@@ -360,12 +376,13 @@ def create_approval(
         if project_record is None:
             raise HTTPException(404, "projectId에 해당하는 프로젝트가 없습니다.")
     pm_id = (project_record.payload or {}).get("pmId") if project_record else None
+    role_labels = ["검토", "승인"]
     for index, approver in enumerate(approvers):
         line.append(
             {
                 "who": approver.name,
                 "userId": approver.id,
-                "role": "확인" if approver.id == pm_id else "승인",
+                "role": "확인" if approver.id == pm_id else role_labels[min(index, 1)],
                 "state": "now" if index == 0 else "wait",
                 "at": "대기",
             }
@@ -460,7 +477,7 @@ def patch_approval(
         )
         approvers = _approvers(db, data.get("kind", "비용 승인"), amount_value, user.id)
         if not approvers:
-            raise HTTPException(409, "결재를 승인할 FA 계정이 없습니다.")
+            raise HTTPException(409, "결재선을 구성할 다른 담당자 계정이 없습니다.")
         data["amountValue"] = amount_value
         if data.get("kind") != "인력 지원":
             data["amount"] = f"{amount_value:,}원"
@@ -477,7 +494,7 @@ def patch_approval(
             {
                 "who": a.name,
                 "userId": a.id,
-                "role": "승인",
+                "role": "검토" if i == 0 else "승인",
                 "state": "now" if i == 0 else "wait",
                 "at": "대기",
             }
@@ -520,21 +537,9 @@ def _decide(approval_id: str, action: str, reason: str | None, db: Session, user
     record = get_record(db, "approval", approval_id)
     if record.payload.get("status") not in {"결재 대기", "검토 중"}:
         raise HTTPException(409, "처리할 수 있는 결재 상태가 아닙니다.")
+    index, current = _current_approver(record, user)
     line = [dict(x) for x in record.payload.get("line", [])]
-    now = iso(datetime.now().astimezone())
-    try:
-        index, _ = _current_approver(record, user)
-        line[index].update({"state": "done", "at": now})
-    except HTTPException:
-        if not _is_fa(user):
-            raise
-        # FA 는 최종 승인자다. 예전 규칙으로 다른 사람에게 가 있는 결재도 FA 가 직접 결정한다
-        line.append(
-            {"who": user.name, "userId": user.id, "role": "승인", "state": "done", "at": now}
-        )
-    if _is_fa(user):
-        # FA 의 결정이 최종이라 남은 단계는 정리한다
-        line = [step for step in line if step.get("state") == "done"]
+    line[index].update({"state": "done", "at": iso(datetime.now().astimezone())})
     data = {**record.payload, "line": line}
     if action == "reject":
         if not reason or not reason.strip():
