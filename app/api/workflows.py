@@ -780,28 +780,50 @@ def finance_summary(
     surplus = available - approved_expense_total - bank_expense_total - paid_payout_total
     flow = finance.get("flow", [])
     if not flow:
-        flow_months = sorted(
-            {
-                str(r.payload.get("date", ""))[:7]
-                for r in collected + bank_expenses + bank_incomes
-                if str(r.payload.get("date", ""))[:7]
-            }
+        flow_months = {
+            str(record.payload.get("date", ""))[:7]
+            for record in collected + bank_expenses + bank_incomes
+            if str(record.payload.get("date", ""))[:7]
+        }
+        flow_months.update(
+            str(approval.payload.get("useDate", ""))[:7]
+            for approval in approvals
+            if approval.payload.get("status") == "승인"
+            and str(approval.id) not in paid_approval_ids
+            and str(approval.payload.get("useDate", ""))[:7]
+        )
+        flow_months.update(
+            str(payout.payload.get("paidAt", ""))[:7]
+            for payout in paid_payouts
+            if str(payout.payload.get("paidAt", ""))[:7]
         )
         flow = [
             {
-                "month": month,
+                "month": flow_month,
                 "income": sum(
                     int(r.payload.get("amount", 0) or 0)
                     for r in collected + bank_incomes
-                    if str(r.payload.get("date", "")).startswith(month)
+                    if str(r.payload.get("date", "")).startswith(flow_month)
                 ),
                 "expense": sum(
-                    int(e.payload.get("amount", 0))
+                    int(approval.payload.get("amountValue", 0) or 0)
+                    for approval in approvals
+                    if approval.payload.get("status") == "승인"
+                    and str(approval.id) not in paid_approval_ids
+                    and str(approval.payload.get("useDate", "")).startswith(flow_month)
+                )
+                + sum(
+                    int(e.payload.get("amount", 0) or 0)
                     for e in bank_expenses
-                    if str(e.payload.get("date", "")).startswith(month)
+                    if str(e.payload.get("date", "")).startswith(flow_month)
+                )
+                + sum(
+                    int(payout.payload.get("paidAmount", 0) or 0)
+                    for payout in paid_payouts
+                    if str(payout.payload.get("paidAt", "")).startswith(flow_month)
                 ),
             }
-            for month in flow_months
+            for flow_month in sorted(flow_months)
         ]
     last_synced = db.scalar(
         select(BankSyncRun.finished_at)
