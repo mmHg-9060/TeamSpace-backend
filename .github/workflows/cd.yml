@@ -25,7 +25,7 @@ jobs:
           host: ${{ secrets.SERVER_HOST }}
           port: ${{ secrets.SERVER_PORT }}
           key: ${{ secrets.SERVER_KEY }}
-          script: |
+          scripts: |
             set -e
             cd ~/TeamSpace-backend
             
